@@ -38,6 +38,7 @@
 # =====================================================================
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -60,7 +61,7 @@ logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger("equity_ai")
 
 IST = ZoneInfo("Asia/Kolkata")
-APP_VERSION = "EQUITY V1"
+APP_VERSION = "EQUITY V1.1"
 REAL_ORDER_CODE_PRESENT = False  # jaan bujh ke: order function hai hi nahi
 
 # ---------------------------------------------------------------------
@@ -114,12 +115,12 @@ UNIVERSE = {
     "DIVISLAB": ("Divi's Labs", "Pharma", "10940"),
     "BRITANNIA": ("Britannia", "FMCG", "547"),
     "NESTLEIND": ("Nestle India", "FMCG", "17963"),
-    "SUZLON": ("Suzlon Energy", "Renewable", "13061"),
+    "SUZLON": ("Suzlon Energy", "Renewable", None),  # purana token galat tha (360ONE aaya)
     "ETERNAL": ("Eternal (Zomato)", "Consumer Tech", "5097"),
     "JIOFIN": ("Jio Financial", "Financials", "18143"),
     "IRFC": ("IRFC", "Railway PSU", "2029"),
-    "RVNL": ("Rail Vikas Nigam", "Railway", "30108"),
-    "IREDA": ("IREDA", "Renewable Finance", "20108"),
+    "RVNL": ("Rail Vikas Nigam", "Railway", None),  # purana token galat tha (ABFRL aaya)
+    "IREDA": ("IREDA", "Renewable Finance", None),  # purana token galat tha (bond aaya)
     "IRCTC": ("IRCTC", "Railway", "13611"),
     "HAL": ("Hindustan Aeronautics", "Defence", "2303"),
     "BEL": ("Bharat Electronics", "Defence", "383"),
@@ -209,7 +210,9 @@ UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/1
 
 # Module level cache: rerun pe dobara network nahi, reboot pe saaf.
 _CACHE = {"angel_jwt": "", "angel_jwt_ts": 0.0, "angel_err": "", "angel_fail_ts": 0.0,
-          "scrip_tokens": {}, "scrip_ts": 0.0, "candles": {}}
+          "scrip_tokens": {}, "scrip_ts": 0.0, "candles": {},
+          "upstox_keys": {}, "upstox_ts": 0.0,
+          "angel_candle_fails": 0, "angel_candle_dead_until": 0.0}
 
 
 # ---------------------------------------------------------------------
@@ -370,7 +373,7 @@ def load_scrip_tokens(wanted):
     try:
         r = requests.get(
             "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
-            headers=UA, timeout=12)
+            headers=UA, timeout=25)
         if r.ok:
             want = set(missing)
             for item in r.json():
@@ -387,12 +390,15 @@ def load_scrip_tokens(wanted):
 
 
 def token_for(sym):
+    """Scrip master ka token pehle (taaza), seed token sirf fallback.
+    Purani file ke kuch seed token galat nikle, isliye ye order hai."""
     if sym == "NIFTY":
         return NIFTY_TOKEN
+    scrip_tok = _CACHE["scrip_tokens"].get(sym, "")
+    if scrip_tok:
+        return scrip_tok
     info = UNIVERSE.get(sym)
-    if info and info[2]:
-        return info[2]
-    return _CACHE["scrip_tokens"].get(sym, "")
+    return info[2] if info and info[2] else ""
 
 
 def angel_quotes(symbols):
@@ -400,7 +406,7 @@ def angel_quotes(symbols):
     jwt = angel_login()
     if not jwt:
         return {}, _CACHE["angel_err"]
-    load_scrip_tokens([s for s in symbols if not token_for(s)])
+    load_scrip_tokens([s for s in symbols if s != "NIFTY"])  # sabke token taaza check
     token_map = {}
     for s in symbols:
         tok = token_for(s)
@@ -468,6 +474,12 @@ def angel_quotes(symbols):
 
 
 def angel_candles(sym, token):
+    """Angel candle. 403 khali jawab aana is endpoint ki jaani hui bimari hai
+    (login + quote chalta hai, candle pe false rate-limit). Isliye status
+    code ke saath error, ek retry, aur 3 baar fail ho to 30 min ke liye
+    Angel candle band karke seedha Upstox pe jao (circuit breaker)."""
+    if time.time() < _CACHE["angel_candle_dead_until"]:
+        return pd.DataFrame(), "Angel candle 403 ki wajah se band hai, Upstox use ho raha hai"
     jwt = angel_login()
     if not jwt or not token:
         return pd.DataFrame(), _CACHE["angel_err"] or "token nahi"
@@ -478,25 +490,46 @@ def angel_candles(sym, token):
         "fromdate": start.strftime("%Y-%m-%d") + " 09:15",
         "todate": end.strftime("%Y-%m-%d %H:%M"),
     }
-    try:
-        r = requests.post(
-            "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
-            headers=_angel_headers(jwt), data=json.dumps(body), timeout=8)
-        j = r.json() if r.text else {}
-        rows = j.get("data") or []
-        if not rows:
-            return pd.DataFrame(), f"Angel candle khali: {str(j.get('message') or r.status_code)[:90]}"
-        df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
-        df["datetime"] = pd.to_datetime(df["datetime"])
-        if df["datetime"].dt.tz is None:
-            df["datetime"] = df["datetime"].dt.tz_localize(IST)
-        else:
-            df["datetime"] = df["datetime"].dt.tz_convert(IST)
-        for c in ["open", "high", "low", "close", "volume"]:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-        return df.dropna(subset=["close"]).reset_index(drop=True), ""
-    except Exception as e:
-        return pd.DataFrame(), f"Angel candle error: {str(e)[:90]}"
+    last_err = ""
+    for attempt in (1, 2):
+        try:
+            r = requests.post(
+                "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData",
+                headers=_angel_headers(jwt), data=json.dumps(body), timeout=8)
+            try:
+                j = r.json() if r.text else {}
+            except Exception:
+                j = {}
+            rows = j.get("data") or []
+            if rows:
+                _CACHE["angel_candle_fails"] = 0
+                df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
+                df["datetime"] = pd.to_datetime(df["datetime"])
+                if df["datetime"].dt.tz is None:
+                    df["datetime"] = df["datetime"].dt.tz_localize(IST)
+                else:
+                    df["datetime"] = df["datetime"].dt.tz_convert(IST)
+                for c in ["open", "high", "low", "close", "volume"]:
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+                return df.dropna(subset=["close"]).reset_index(drop=True), ""
+            snippet = (r.text or "khali jawab")[:70].replace("\n", " ")
+            last_err = f"Angel candle HTTP {r.status_code}: {j.get('message') or snippet}"
+            if r.status_code in (401,):
+                jwt = angel_login(force=True)
+                if jwt and attempt == 1:
+                    continue
+            if r.status_code in (403, 429) or not r.text:
+                _CACHE["angel_candle_fails"] += 1
+                if _CACHE["angel_candle_fails"] >= 3:
+                    _CACHE["angel_candle_dead_until"] = time.time() + 1800
+                if attempt == 1:
+                    time.sleep(2.0)
+                    continue
+            break
+        except Exception as e:
+            last_err = f"Angel candle error: {str(e)[:90]}"
+            break
+    return pd.DataFrame(), last_err
 
 
 # ---------------------------------------------------------------------
@@ -548,24 +581,113 @@ def yahoo_chart(sym):
     return pd.DataFrame(), {}, last_err
 
 
+def load_upstox_keys(wanted):
+    """Upstox instrument_key (NSE_EQ|ISIN) unki public file se, cache ke saath.
+    Ek baar poori universe ke key le lo, baar baar file mat kheecho."""
+    missing = [s for s in wanted if s not in _CACHE["upstox_keys"]]
+    if not missing:
+        return _CACHE["upstox_keys"]
+    if time.time() - _CACHE["upstox_ts"] < 3600 and _CACHE["upstox_keys"]:
+        return _CACHE["upstox_keys"]
+    try:
+        r = requests.get(
+            "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
+            headers=UA, timeout=20)
+        if r.ok:
+            items = __import__("json").loads(gzip.decompress(r.content))
+            want = set(wanted) | set(UNIVERSE.keys())
+            for item in items:
+                if str(item.get("segment", "")).upper() != "NSE_EQ":
+                    continue
+                tsym = str(item.get("trading_symbol", "")).strip().upper()
+                if tsym in want and item.get("instrument_key"):
+                    _CACHE["upstox_keys"][tsym] = str(item["instrument_key"])
+            _CACHE["upstox_ts"] = time.time()
+    except Exception as e:
+        logger.warning("upstox keys fail: %s", e)
+    return _CACHE["upstox_keys"]
+
+
+def _parse_upstox_candles(rows):
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame([r[:6] for r in rows],
+                      columns=["datetime", "open", "high", "low", "close", "volume"])
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    if df["datetime"].dt.tz is None:
+        df["datetime"] = df["datetime"].dt.tz_localize(IST)
+    else:
+        df["datetime"] = df["datetime"].dt.tz_convert(IST)
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df.dropna(subset=["close"]).sort_values("datetime").reset_index(drop=True)
+
+
+def upstox_candles(sym):
+    """Upstox public historical candle (token nahi chahiye).
+    Kal tak ka historical + aaj ka intraday jod ke deta hai."""
+    if sym == "NIFTY":
+        key = "NSE_INDEX|Nifty 50"
+    else:
+        load_upstox_keys([sym])
+        key = _CACHE["upstox_keys"].get(sym, "")
+    if not key:
+        return pd.DataFrame(), f"Upstox key nahi mila {sym} ke liye"
+    enc = urllib.parse.quote(key, safe="")
+    today = now_ist().date()
+    frm = today - timedelta(days=6)
+    urls = [
+        f"https://api.upstox.com/v3/historical-candle/{enc}/minutes/5/{today}/{frm}",
+        f"https://api.upstox.com/v3/historical-candle/intraday/{enc}/minutes/5",
+    ]
+    frames, errors = [], []
+    for url in urls:
+        try:
+            r = requests.get(url, headers={"Accept": "application/json", **UA}, timeout=6)
+            if not r.ok:
+                errors.append(f"Upstox HTTP {r.status_code}")
+                continue
+            rows = ((r.json().get("data") or {}).get("candles") or [])
+            df = _parse_upstox_candles(rows)
+            if not df.empty:
+                frames.append(df)
+        except Exception as e:
+            errors.append(f"Upstox error: {str(e)[:60]}")
+    if not frames:
+        return pd.DataFrame(), "; ".join(errors) or "Upstox candle khali"
+    out = pd.concat(frames).drop_duplicates(subset=["datetime"]).sort_values("datetime")
+    return out.reset_index(drop=True), ""
+
+
 def fetch_candles_cached(sym, prefer_angel):
-    """45 sec cache - rerun / paper button pe dobara fetch nahi hoga."""
+    """Candle chain: Angel -> Upstox public -> Yahoo. Jo chale wahi, aur
+    source saaf bataya jayega. 45 sec cache, rerun pe dobara fetch nahi.
+    Returns (df, quote, error_note, candle_source)."""
     hit = _CACHE["candles"].get(sym)
     if hit and time.time() - hit[0] < 45:
-        return hit[1], hit[2], hit[3]
-    df, quote, err = pd.DataFrame(), {}, ""
+        return hit[1], hit[2], hit[3], hit[4]
+    df, quote, notes, source = pd.DataFrame(), {}, [], ""
     if prefer_angel:
         df, err = angel_candles(sym, token_for(sym))
-        if df.empty:
-            df2, quote, err2 = yahoo_chart(sym)
-            if not df2.empty:
-                df, err = df2, (err + " | Yahoo se liya") if err else ""
-            else:
-                err = (err + " | " + err2).strip(" |")
-    else:
+        if not df.empty:
+            source = "ANGEL"
+        elif err:
+            notes.append(err)
+    if df.empty:
+        df, err = upstox_candles(sym)
+        if not df.empty:
+            source = "UPSTOX"
+        elif err:
+            notes.append(err)
+    if df.empty:
         df, quote, err = yahoo_chart(sym)
-    _CACHE["candles"][sym] = (time.time(), df, quote, err)
-    return df, quote, err
+        if not df.empty:
+            source = "YAHOO"
+        elif err:
+            notes.append(err)
+    note = " | ".join(notes)
+    _CACHE["candles"][sym] = (time.time(), df, quote, note, source)
+    return df, quote, note, source
 
 
 # ---------------------------------------------------------------------
@@ -669,7 +791,7 @@ def _light(pts, full):
     return "🔴"
 
 
-def analyze_stock(sym, quote, df_raw, nifty_ctx, cfg):
+def analyze_stock(sym, quote, df_raw, nifty_ctx, cfg, candle_source=""):
     """Returns dict ya None. cfg: capital, risk_pct, max_sl_pct, brokerage."""
     if df_raw is None or df_raw.empty:
         return None
@@ -925,6 +1047,7 @@ def analyze_stock(sym, quote, df_raw, nifty_ctx, cfg):
         "breakeven_pts": round(breakeven_pts, 2),
         "parts": [(n, p, full, d, _light(p, full)) for n, p, full, d in parts],
         "traps": traps, "source": quote.get("source", ""),
+        "candle_source": candle_source,
         "candle_time": str(pd.to_datetime(df["datetime"].iloc[-1]).strftime("%H:%M")),
         "forming": forming is not None,
     }
@@ -1057,15 +1180,16 @@ def run_scan(symbols, cfg, progress=None):
     prefer_angel = source.startswith("ANGEL")
     results = []
     for i, sym in enumerate(cand):
+        candle_source = "YAHOO"
         if sym in candle_cache:
             df = candle_cache[sym]
         else:
-            df, _q, err = fetch_candles_cached(sym, prefer_angel)
+            df, _q, err, candle_source = fetch_candles_cached(sym, prefer_angel)
             if df.empty and err:
                 errors.append(f"{sym} candle: {err}")
-            if prefer_angel:
-                time.sleep(0.35)  # 3 req/sec wali limit se neeche raho
-        res = analyze_stock(sym, stock_quotes[sym], df, nifty_ctx, cfg)
+            time.sleep(0.3)  # rate-limit se neeche raho, chahe source koi bhi ho
+        res = analyze_stock(sym, stock_quotes[sym], df, nifty_ctx, cfg,
+                            candle_source=candle_source)
         if res:
             if direction == "LONG" and res["side"] != "LONG":
                 res["verdict"], res["colour"] = "HOLD KARO - NO TRADE", "gold"
@@ -1075,6 +1199,11 @@ def run_scan(symbols, cfg, progress=None):
         if progress:
             progress(0.55 + 0.45 * (i + 1) / max(1, len(cand)),
                      f"AI matrix {i + 1}/{len(cand)}: {sym}")
+    candle_errs = [e for e in errors if " candle:" in e]
+    if len(candle_errs) > 2:
+        errors = [e for e in errors if " candle:" not in e]
+        errors.append(f"{len(candle_errs)} stock ki candle nahi aayi. "
+                      f"Example: {candle_errs[0]}")
     results.sort(key=lambda r: (r["verdict"] in ("BUY KARO", "SELL KARO"), r["score"]),
                  reverse=True)
     return {
@@ -1162,7 +1291,8 @@ def show_result_detail(r):
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
     st.caption(f"Day {r['day_low']} - {r['day_high']} | ORB {r['orb_low']} - {r['orb_high']} | "
                f"Kal {r['prev_low']} - {r['prev_high']} | Turnover ₹{r['turnover_cr']} Cr | "
-               f"Source {r['source']} | Last closed candle {r['candle_time']}"
+               f"Quote {r['source']} | Candle {r.get('candle_source') or '-'} | "
+               f"Last closed candle {r['candle_time']}"
                f"{' | forming candle chal rahi hai, uspe confirm nahi kiya' if r['forming'] else ''}")
 
 
@@ -1351,14 +1481,15 @@ def main():
     if st.button("Is stock ka matrix lao") and manual:
         with st.spinner(f"{manual} ki candle aa rahi hai..."):
             load_scrip_tokens([manual])
-            df, yq, err = fetch_candles_cached(manual, prefer_angel=True)
+            df, yq, err, candle_source = fetch_candles_cached(manual, prefer_angel=True)
             quote = yq
             aq, _e = angel_quotes([manual, "NIFTY"])
             if aq.get(manual, {}).get("ltp"):
                 quote = aq[manual]
             nifty_ctx = {"pct": fnum((aq.get("NIFTY") or {}).get("pct"), 0.0) or 0.0,
                          "regime_adj": 0.0}
-            res = analyze_stock(manual, quote, df, nifty_ctx, cfg)
+            res = analyze_stock(manual, quote, df, nifty_ctx, cfg,
+                                candle_source=candle_source)
         if res:
             st.session_state["manual_result"] = res
         else:
